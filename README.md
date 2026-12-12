@@ -45,7 +45,7 @@ claude-kit keeps your files in a kits folder, which you can put under git, and l
 └── auto/local/notify.js         →   ~/.claude-auto/local/notify.js
 ```
 
-`examples/kits/` in this repo has this layout, without the hook script. `claude-kit link` creates those links. On a new machine, clone your kits folder, run `claude-kit link`, and every kit is back as it was.
+`examples/kits/` in this repo has this layout, without the hook script. `claude-kit link` creates those links, one per file. It follows symlinks, so a folder you keep somewhere else, such as a skill in a plugin repo, can be a symlink in the kits folder (`shared/skills/my-skill -> ~/code/my-plugins/skills/my-skill`) and each kit links its files through it, with one copy to maintain. Python caches (`__pycache__`, `.pytest_cache`) and `.DS_Store` are left out. On a new machine, clone your kits folder, run `claude-kit link`, and every kit is back as it was.
 
 Claude Code writes through a linked `settings.json` (for example on `claude plugin enable`): the link stays and the change lands in your versioned file. Claude Code rewrites the whole file with its keys sorted, so expect a one-time reordering diff after the first write.
 

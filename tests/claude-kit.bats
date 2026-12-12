@@ -265,6 +265,41 @@ make_kit_files() {
     [ "$(readlink "$HOME/.claude-auto/commands/handoff.md")" = "$CLAUDE_KITS_DIR/shared/commands/handoff.md" ]
 }
 
+@test "a symlinked folder in shared is linked file by file, through the symlink" {
+    make_kit_files
+    mkdir -p "$WORK/source/demo/scripts" "$CLAUDE_KITS_DIR/shared/skills"
+    echo "skill" >"$WORK/source/demo/SKILL.md"
+    echo "script" >"$WORK/source/demo/scripts/run.sh"
+    ln -s "$WORK/source/demo" "$CLAUDE_KITS_DIR/shared/skills/demo"
+    run "$KIT" link work
+    [ "$status" -eq 0 ]
+    [ "$(readlink "$HOME/.claude-work/skills/demo/SKILL.md")" = "$CLAUDE_KITS_DIR/shared/skills/demo/SKILL.md" ]
+    [ "$(readlink "$HOME/.claude-work/skills/demo/scripts/run.sh")" = "$CLAUDE_KITS_DIR/shared/skills/demo/scripts/run.sh" ]
+    [ "$(cat "$HOME/.claude-work/skills/demo/scripts/run.sh")" = "script" ]
+}
+
+@test "a symlinked folder in a kit's own folder is linked too" {
+    make_kit_files
+    mkdir -p "$WORK/source/mine"
+    echo "mine" >"$WORK/source/mine/SKILL.md"
+    mkdir -p "$CLAUDE_KITS_DIR/work/skills"
+    ln -s "$WORK/source/mine" "$CLAUDE_KITS_DIR/work/skills/mine"
+    "$KIT" link work
+    [ "$(readlink "$HOME/.claude-work/skills/mine/SKILL.md")" = "$CLAUDE_KITS_DIR/work/skills/mine/SKILL.md" ]
+}
+
+@test "link leaves out Python caches" {
+    make_kit_files
+    mkdir -p "$CLAUDE_KITS_DIR/shared/skills/demo/__pycache__" "$CLAUDE_KITS_DIR/shared/skills/demo/.pytest_cache"
+    echo "skill" >"$CLAUDE_KITS_DIR/shared/skills/demo/SKILL.md"
+    echo "x" >"$CLAUDE_KITS_DIR/shared/skills/demo/__pycache__/cut.cpython-312.pyc"
+    echo "x" >"$CLAUDE_KITS_DIR/shared/skills/demo/.pytest_cache/README.md"
+    "$KIT" link work
+    [ -L "$HOME/.claude-work/skills/demo/SKILL.md" ]
+    [ ! -e "$HOME/.claude-work/skills/demo/__pycache__" ]
+    [ ! -e "$HOME/.claude-work/skills/demo/.pytest_cache" ]
+}
+
 @test "link with no kits links every kit except one using ~/.claude" {
     make_kit_files
     run "$KIT" link
