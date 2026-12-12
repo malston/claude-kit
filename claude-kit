@@ -280,18 +280,26 @@ make_link() {
 
 # Prints "<link path>\0<target>\0" for each link a kit's config dir needs: its
 # own files, and the shared files it doesn't override. Skips .DS_Store.
+# The files under a kits folder to link, NUL-separated. It follows symlinks, so a
+# symlinked folder (say a skill kept in a plugin repo) is linked file by file
+# through the link, and it leaves out .DS_Store and Python caches.
+kit_files() {
+    find -L "$1" \( -name __pycache__ -o -name .pytest_cache \) -prune \
+        -o -type f ! -name .DS_Store -print0
+}
+
 kit_links() {
     local dir="$2" own="$CLAUDE_KITS_DIR/$1" shared="$CLAUDE_KITS_DIR/shared" file rel
     if [[ -d "$shared" ]]; then
         while IFS= read -r -d '' file; do
             rel="${file#"$shared/"}"
             [[ -e "$own/$rel" ]] || printf '%s\0%s\0' "$dir/$rel" "$file"
-        done < <(find "$shared" -type f ! -name .DS_Store -print0)
+        done < <(kit_files "$shared")
     fi
     if [[ -d "$own" ]]; then
         while IFS= read -r -d '' file; do
             printf '%s\0%s\0' "$dir/${file#"$own/"}" "$file"
-        done < <(find "$own" -type f ! -name .DS_Store -print0)
+        done < <(kit_files "$own")
     fi
 }
 
