@@ -387,6 +387,63 @@ make_kit_files() {
     [ ! -e "$HOME/.claude-work/kits.conf" ] && [ ! -L "$HOME/.claude-work/kits.conf" ]
 }
 
+# --- linking on launch ---
+
+@test "launching links a file added to the kits folder since the last link" {
+    make_kit_files
+    "$KIT" link work
+    echo "new command" >"$CLAUDE_KITS_DIR/shared/commands/review.md"
+    run "$KIT" work
+    [ "$status" -eq 0 ]
+    [ "$(readlink "$HOME/.claude-work/commands/review.md")" = "$CLAUDE_KITS_DIR/shared/commands/review.md" ]
+    [[ "$output" == *"claude-kit: linked 1 new file into ~/.claude-work: commands/review.md"* ]]
+    [[ "$output" == *"CLAUDE_CONFIG_DIR=$HOME/.claude-work"* ]]
+}
+
+@test "launching links a file added inside a symlinked folder" {
+    make_kit_files
+    mkdir -p "$WORK/source/demo/scripts" "$CLAUDE_KITS_DIR/shared/skills"
+    echo "skill" >"$WORK/source/demo/SKILL.md"
+    ln -s "$WORK/source/demo" "$CLAUDE_KITS_DIR/shared/skills/demo"
+    "$KIT" link work
+    echo "script" >"$WORK/source/demo/scripts/run.sh"
+    run "$KIT" work
+    [ "$status" -eq 0 ]
+    [ "$(cat "$HOME/.claude-work/skills/demo/scripts/run.sh")" = "script" ]
+}
+
+@test "launching says nothing about links when they are all in place" {
+    make_kit_files
+    "$KIT" link work
+    run "$KIT" work
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"linked"* ]]
+}
+
+@test "launching warns about a file in the way and still starts" {
+    make_kit_files
+    mkdir -p "$HOME/.claude-work"
+    echo "hand edited" >"$HOME/.claude-work/settings.json"
+    run "$KIT" work
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"claude-kit: ~/.claude-work/settings.json already exists and is not claude-kit's link; not linked"* ]]
+    [ "$(cat "$HOME/.claude-work/settings.json")" = "hand edited" ]
+    [ -L "$HOME/.claude-work/CLAUDE.md" ]
+    [[ "$output" == *"CLAUDE_CONFIG_DIR=$HOME/.claude-work"* ]]
+}
+
+@test "launching a kit that uses ~/.claude links nothing" {
+    make_kit_files
+    run "$KIT" main
+    [ "$status" -eq 0 ]
+    [ ! -e "$HOME/.claude/commands" ]
+}
+
+@test "help says launching links new files" {
+    run "$KIT" --help
+    [[ "$output" == *"Launching also links any of the kit's files not linked yet"* ]]
+}
+
 # --- kits ---
 
 @test "kits prints each kit's name, config dir, extra args and aliases, tab-separated" {
