@@ -69,6 +69,10 @@ Linking kit files:
   ~/.claude, which link does not manage. It refuses, changing nothing, if a
   link path already holds something else or one of its parents is not a
   directory. Safe to re-run.
+  Launching also links any of the kit's files not linked yet, so a file added
+  to a kits folder, or to a folder linked into one, needs no separate link. It
+  names the new links, warns about a path that holds something else, and
+  starts either way. A kit using ~/.claude is left alone here too.
 
 Listing kits:
   claude-kit kits prints one line per kit: its name, its config dir with ~
@@ -366,6 +370,28 @@ print_aliases() {
     done
 }
 
+# Links the kit's files that have no link yet, before a launch. Unlike link, a
+# conflict only warns, so the session still starts.
+link_new_files() {
+    local kit="$1" dir="$2" path target problem
+    local -a new=()
+    while IFS= read -r -d '' path && IFS= read -r -d '' target; do
+        [[ -L "$path" && "$(readlink "$path")" == "$target" ]] && continue
+        if problem="$(check_link "$path" "$target" "$(dirname "$dir")" 2>&1)"; then
+            make_link "$path" "$target"
+            new+=("${path#"$dir/"}")
+        else
+            warn "${problem#claude-kit: }; not linked"
+        fi
+    done < <(kit_links "$kit" "$dir")
+    if [[ ${#new[@]} -gt 0 ]]; then
+        local files="${new[*]:0:5}" count="${#new[@]}" noun=file
+        [[ $count -gt 5 ]] && files+=" and $((count - 5)) more"
+        [[ $count -gt 1 ]] && noun=files
+        warn "linked $count new $noun into $(show_path "$dir"): $files"
+    fi
+}
+
 launch() {
     load_kits
     local kit="$1" i
@@ -377,6 +403,7 @@ launch() {
         unset CLAUDE_CONFIG_DIR
     else
         export CLAUDE_CONFIG_DIR="${KIT_DIRS[i]}"
+        link_new_files "$kit" "${KIT_DIRS[i]}"
     fi
     if [[ -n "${KIT_ARGS[i]}" ]]; then
         read -r -a args <<<"${KIT_ARGS[i]}"

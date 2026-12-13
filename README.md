@@ -222,6 +222,7 @@ claude-kit stops with the line number when a line breaks one of these rules.
 - It leaves a kit using `~/.claude` alone. If your default config dir is itself a git repo, version those files there directly.
 - It checks every link before creating any. If a link path already holds a file, or a link to somewhere else, or one of its parent folders isn't a directory, it stops and changes nothing.
 - It's safe to re-run. Links that are already right are left as they are.
+- Launching a kit also links any of its files that have no link yet, so a file added to the kits folder, or to a folder symlinked into it, reaches the config dir on the next launch. It names each new link, warns about a path that already holds something else, and starts the session either way.
 
 ### Environment
 
