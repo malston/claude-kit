@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ABOUTME: Starts Claude Code with a named config profile (a "kit"), and links each
-# ABOUTME: kit's versioned files from a kits folder into its config dir.
+# ABOUTME: kit's versioned files from a kits folder into its config dir. Also continues a
+# ABOUTME: conversation from one kit in another.
 
 set -euo pipefail
 
@@ -22,6 +23,7 @@ usage() {
     cat <<EOF
 usage: claude-kit <kit> [claude args...]
        claude-kit link [<kit>...]
+       claude-kit move [--dry-run] <kit> [<session-id>] [claude args...]
        claude-kit kits
        claude-kit aliases
 
@@ -42,7 +44,7 @@ Kits:
   A line of the form
     alias <name> <kit>
   gives a kit a shell alias; see claude-kit aliases. Kit names alias, link,
-  kits and aliases are reserved.
+  move, kits and aliases are reserved.
 $(kit_list)
 
 Per-project folders:
@@ -73,6 +75,20 @@ Linking kit files:
   to a kits folder, or to a folder linked into one, needs no separate link. It
   names the new links, warns about a path that holds something else, and
   starts either way. A kit using ~/.claude is left alone here too.
+
+Moving a conversation:
+  claude-kit move <kit> starts a copy of a conversation from another kit in
+  <kit>, for when you started in the wrong one. Exit the session, then run it
+  in the same folder. It lists the folder's 10 latest conversations in your
+  other kits, newest first, without those a script started. Press Enter for
+  the newest, or type a number.
+  With a <session-id>, from /status, it asks nothing and works from any folder.
+  --dry-run says what would start, and starts nothing.
+  The copy gets a new session id and runs with <kit>'s settings, plugins and
+  login, so the history goes to <kit>'s account. The original is not changed.
+  /rewind snapshots and permissions granted for the session don't move.
+  It refuses while the session is open in any kit, or if it cannot tell.
+  Needs jq.
 
 Listing kits:
   claude-kit kits prints one line per kit: its name, its config dir with ~
@@ -129,7 +145,7 @@ load_kits() {
             die "kits.conf line $lineno: expected '<kit> <config dir> [extra claude args...]'"
         [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] ||
             die "kits.conf line $lineno: kit name '$name' may only use letters, digits, - and _"
-        [[ "$name" != link && "$name" != kits && "$name" != aliases ]] ||
+        [[ "$name" != link && "$name" != move && "$name" != kits && "$name" != aliases ]] ||
             die "kits.conf line $lineno: '$name' is a claude-kit command and can't be a kit name"
         ! kit_defined "$name" ||
             die "kits.conf line $lineno: kit '$name' is already defined"
@@ -392,8 +408,8 @@ link_new_files() {
     fi
 }
 
+# Starts Claude Code with kit $1 and the remaining arguments. Needs load_kits first.
 launch() {
-    load_kits
     local kit="$1" i
     shift
     i="$(kit_index "$kit")"
@@ -434,6 +450,172 @@ launch() {
     exec "$CLAUDE_BIN" ${args[@]+"${args[@]}"} "$@"
 }
 
+is_session_id() {
+    [[ "$1" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
+}
+
+# Prints a path as Claude Code names its project folder: every character other than a
+# letter, digit or - becomes -.
+project_name() {
+    echo "${1//[^A-Za-z0-9-]/-}"
+}
+
+# Prints the index of each kit, leaving out one that shares an earlier kit's config dir.
+distinct_kits() {
+    local i seen=$'\n'
+    for ((i = 0; i < ${#KIT_NAMES[@]}; i++)); do
+        [[ "$seen" != *$'\n'"${KIT_DIRS[i]}"$'\n'* ]] || continue
+        seen+="${KIT_DIRS[i]}"$'\n'
+        echo "$i"
+    done
+}
+
+# Prints "<session id><tab><kit>" for each session running under any kit; fails if claude
+# can't say. CLAUDE_CODE_DISABLE_AGENT_VIEW would make `claude agents` refuse to run.
+open_sessions() {
+    local i list
+    local -a vars
+    for i in $(distinct_kits); do
+        vars=(-u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_DISABLE_AGENT_VIEW)
+        uses_default_dir "${KIT_DIRS[i]}" || vars+=("CLAUDE_CONFIG_DIR=${KIT_DIRS[i]}")
+        if ! list="$(env "${vars[@]}" "$CLAUDE_BIN" agents --json 2>/dev/null </dev/null)" || [[ -z "$list" ]] ||
+            ! jq -r --arg kit "${KIT_NAMES[i]}" 'if type == "array" then .[] | select(.sessionId) | "\(.sessionId)\t\($kit)"
+                else error("not a list") end' <<<"$list" 2>/dev/null; then
+            die "cannot tell which sessions are open under ${KIT_NAMES[i]}: \`$CLAUDE_BIN agents --json\` gave no list"
+        fi
+    done
+}
+
+# Prints the kit session $2 is open under, from open_sessions output $1, if any.
+open_under() {
+    awk -F '\t' -v id="$2" '$1 == id { print $2; exit }' <<<"$1"
+}
+
+# Prints the folder transcript $1 is filed under: the recorded cwd that gives the project
+# folder its name.
+session_folder() {
+    local project cwd
+    project="$(basename "$(dirname "$1")")"
+    while IFS= read -r cwd; do
+        if [[ "$(project_name "$cwd")" == "$project" ]]; then
+            echo "$cwd"
+            return 0
+        fi
+    done < <(jq -rR 'fromjson? | .cwd? // empty' "$1" | awk '!seen[$0]++')
+    return 1
+}
+
+# Prints what to call the conversation in transcript $1: your title, Claude's, the last
+# prompt, or the first. Prints nothing when nothing was said in it, or when a script
+# started it: its entrypoint is then sdk-something, or missing in old transcripts.
+conversation_title() {
+    jq -nrR '
+        def text: if type == "string" then . else [.[]? | select(.type? == "text").text] | first end;
+        reduce (inputs | fromjson? | objects) as $l ({};
+            (if $l.type == "user" and (($l.entrypoint // "sdk") | startswith("sdk") | not)
+                then .yours = true else . end)
+            | if $l.type == "custom-title" then .custom = $l.customTitle
+            elif $l.type == "ai-title" then .ai = $l.aiTitle
+            elif $l.type == "last-prompt" then .last = $l.lastPrompt
+            elif $l.type == "user" and .first == null and ($l.isMeta | not) then
+                .first = (($l.message.content | text | select(. != null and (startswith("<") | not))) // null)
+            else . end)
+        | select(.yours) | .custom // .ai // .last // .first // empty
+        | .[0:500] | gsub("[[:cntrl:][:space:]]+"; " ") | .[0:70]' "$1"
+}
+
+# Lists the current folder's conversations outside config dir $1, and asks which to copy to
+# kit $2. $3 is open_sessions output. Sets PICKED to the session id.
+PICKED=""
+pick_conversation() {
+    local not_dir="$1" to="$2" running="$3" here file title id kit i choice
+    local -a files=() ids=()
+    here="$(pwd -P)"
+    for i in $(distinct_kits); do
+        [[ "${KIT_DIRS[i]}" != "$not_dir" ]] || continue
+        for file in "${KIT_DIRS[i]}/projects/$(project_name "$here")"/*.jsonl; do
+            if is_session_id "$(basename "$file" .jsonl)"; then files+=("$file"); fi
+        done
+    done
+    if [[ ${#files[@]} -gt 0 ]]; then
+        while IFS= read -r file; do
+            title="$(conversation_title "$file")"
+            [[ -n "$title" ]] || continue
+            id="$(basename "$file" .jsonl)"
+            for i in $(distinct_kits); do
+                [[ "$file" != "${KIT_DIRS[i]}"/projects/* ]] || kit="${KIT_NAMES[i]}"
+            done
+            if [[ -n "$(open_under "$running" "$id")" ]]; then
+                echo "    still open, exit it to move it: $title ($kit)"
+                continue
+            fi
+            ids+=("$id")
+            printf '%3d) %s  %-9s %s\n' "${#ids[@]}" "$(date -r "$file" '+%b %d %H:%M')" "$kit" "$title"
+            [[ ${#ids[@]} -lt 10 ]] || break
+        done < <(ls -t "${files[@]}")
+    fi
+    [[ ${#ids[@]} -gt 0 ]] ||
+        die "no conversation to move ran in $here under another kit. Run this in the folder you ran claude in, or give the session id."
+    printf 'Copy which one to %s? [1] ' "$to"
+    IFS= read -r choice || die "nothing picked"
+    choice="${choice:-1}"
+    [[ "$choice" =~ ^([1-9]|10)$ && "$choice" -le ${#ids[@]} ]] || die "nothing picked"
+    PICKED="${ids[choice - 1]}"
+}
+
+# Starts a copy of a conversation from another kit in kit $1; see usage.
+move_conversation() {
+    local dry_run="" to id="" to_dir running open i file from="" transcript="" folder
+    case "${1:-}" in
+        -h | --help) usage; exit 0 ;;
+        --dry-run) dry_run=1; shift ;;
+    esac
+    [[ $# -gt 0 ]] || die "usage: claude-kit move [--dry-run] <kit> [<session-id>] [claude args...]"
+    to="$1"
+    shift
+    if [[ $# -gt 0 && "$1" != -* ]]; then
+        id="$1"
+        shift
+        is_session_id "$id" || die "'$id' is not a session id. Leave it out to pick from a list."
+    fi
+    command -v jq >/dev/null || die "move needs jq, which is not on PATH"
+    load_kits
+    i="$(kit_index "$to")"
+    to_dir="${KIT_DIRS[i]}"
+
+    running="$(open_sessions)"
+    if [[ -z "$id" ]]; then
+        pick_conversation "$to_dir" "$to" "$running"
+        id="$PICKED"
+    fi
+
+    for i in $(distinct_kits); do
+        for file in "${KIT_DIRS[i]}"/projects/*/"$id.jsonl"; do
+            [[ -f "$file" ]] || continue
+            [[ "${KIT_DIRS[i]}" != "$to_dir" ]] ||
+                die "$to already has this conversation. To open it: claude-kit $to --resume $id"
+            [[ -z "$transcript" ]] || die "more than one copy of this conversation: $transcript and $file"
+            from="${KIT_NAMES[i]}" transcript="$file"
+        done
+    done
+    [[ -n "$transcript" ]] || die "no kit has a conversation with the id $id"
+    folder="$(session_folder "$transcript")" ||
+        die "cannot tell which folder the conversation ran in, from $transcript"
+    [[ -d "$folder" ]] || die "the conversation's folder is gone: $folder"
+    open="$(open_under "$running" "$id")"
+    [[ -z "$open" ]] || die "the session is still open under $open. Exit it first."
+
+    if [[ -n "$dry_run" ]]; then
+        echo "would copy $id from $from to $to, in $folder"
+        exit 0
+    fi
+    echo "copying $id from $from to $to, in $folder"
+    CLAUDE_KITS_DIR="$(cd "$CLAUDE_KITS_DIR" && pwd)"
+    cd "$folder"
+    # Without --fork-session, Claude Code would go on writing to the other kit's transcript.
+    launch "$to" --resume "$transcript" --fork-session "$@"
+}
+
 main() {
     if [[ $# -eq 0 ]]; then
         usage >&2
@@ -442,9 +624,11 @@ main() {
     case "$1" in
         -h | --help) usage; exit 0 ;;
         link) shift; link_kits "$@"; exit 0 ;;
+        move) shift; move_conversation "$@" ;;
         kits) list_kits; exit 0 ;;
         aliases) print_aliases; exit 0 ;;
     esac
+    load_kits
     launch "$@"
 }
 
