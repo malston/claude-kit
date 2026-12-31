@@ -36,6 +36,7 @@ SH
 }
 
 teardown() {
+    cd /
     rm -rf "$WORK"
 }
 
@@ -827,4 +828,411 @@ cw --resume'
     run "$KIT" --help
     [ "$status" -eq 0 ]
     [[ "$output" == *"CLAUDE_KIT_MEMORY_DIR"* ]]
+}
+
+# --- move ---
+
+ID=11111111-2222-3333-4444-555555555555
+OLD=aaaaaaaa-2222-3333-4444-555555555555
+NEW=bbbbbbbb-2222-3333-4444-555555555555
+
+# Moves to the repo's real path, and swaps in a claude that lists the running sessions in a
+# config dir's agents.json, and otherwise records where and how it was started.
+move_setup() {
+    WORK="$(cd "$WORK" && pwd -P)"
+    REPO="$WORK/code/my_app"
+    mkdir -p "$REPO" "$HOME/.claude"
+    cat >"$CLAUDE_BIN" <<SH
+#!/usr/bin/env bash
+if [[ "\$*" == "agents --json" ]]; then
+    [[ -z "\${CLAUDE_CODE_DISABLE_AGENT_VIEW:-}" ]] || exit 1
+    cat "\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/agents.json" 2>/dev/null || echo '[]'
+    exit 0
+fi
+{ pwd -P; echo "\${CLAUDE_CONFIG_DIR-<unset>}"; printf '%s\n' "\$@"; } >"$WORK/started"
+SH
+}
+
+# Writes a transcript in config dir $1 for a session that ran in $2, and prints its path.
+transcript() {
+    local file="$1/projects/${2//[^A-Za-z0-9-]/-}/$ID.jsonl"
+    mkdir -p "$(dirname "$file")"
+    printf '{"type":"summary"}\n{"cwd":"%s/sub"}\n{"cwd":"%s"}\n' "$2" "$2" >"$file"
+    echo "$file"
+}
+
+refused() {
+    [ "$status" -eq 2 ]
+    [ ! -e "$WORK/started" ]
+}
+
+@test "move: starts a copy in the other kit, in the session's own folder" {
+    move_setup
+    file="$(transcript "$HOME/.claude-auto" "$REPO")"
+    cd "$WORK"
+    run "$KIT" move work "$ID"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$WORK/started")" = "$REPO"$'\n'"$HOME/.claude-work"$'\n--resume\n'"$file"$'\n--fork-session' ]
+    [[ "$output" == *"from auto to work"* ]]
+}
+
+@test "move: moves a conversation out of the default config dir" {
+    move_setup
+    file="$(transcript "$HOME/.claude" "$REPO")"
+    run "$KIT" move work "$ID"
+    [ "$status" -eq 0 ]
+    grep -qxF -- "$file" "$WORK/started"
+}
+
+@test "move: passes further arguments on to claude" {
+    move_setup
+    transcript "$HOME/.claude-auto" "$REPO"
+    run "$KIT" move work "$ID" -n "new name"
+    [ "$status" -eq 0 ]
+    [ "$(tail -2 "$WORK/started")" = $'-n\nnew name' ]
+}
+
+@test "move: leaves the original transcript as it was" {
+    move_setup
+    file="$(transcript "$HOME/.claude-auto" "$REPO")"
+    before="$(cksum "$file")"
+    run "$KIT" move work "$ID"
+    [ "$status" -eq 0 ]
+    [ "$(cksum "$file")" = "$before" ]
+}
+
+@test "move: a folder whose name has a space works" {
+    move_setup
+    mkdir -p "$WORK/my notes"
+    transcript "$HOME/.claude-auto" "$WORK/my notes"
+    run "$KIT" move work "$ID"
+    [ "$status" -eq 0 ]
+    [ "$(head -1 "$WORK/started")" = "$WORK/my notes" ]
+}
+
+@test "move: --dry-run says what it would do and starts nothing" {
+    move_setup
+    transcript "$HOME/.claude-auto" "$REPO"
+    run "$KIT" move --dry-run work "$ID"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"would"*"from auto to work"* ]]
+    [ ! -e "$WORK/started" ]
+}
+
+@test "move: refuses a session that is still open" {
+    move_setup
+    transcript "$HOME/.claude-auto" "$REPO"
+    echo "[{\"sessionId\":\"$ID\"}]" >"$HOME/.claude-auto/agents.json"
+    run "$KIT" move work "$ID"
+    refused
+    [[ "$output" == *"still open"* ]]
+}
+
+@test "move: refuses a session that is open under a third kit" {
+    move_setup
+    transcript "$HOME/.claude-auto" "$REPO"
+    echo "[{\"sessionId\":\"$ID\"}]" >"$HOME/.claude/agents.json"
+    run "$KIT" move work "$ID"
+    refused
+    [[ "$output" == *"still open"*"main"* ]]
+}
+
+@test "move: another open session does not get in the way" {
+    move_setup
+    transcript "$HOME/.claude-auto" "$REPO"
+    echo '[{"sessionId":"99999999-2222-3333-4444-555555555555"}]' >"$HOME/.claude-auto/agents.json"
+    run "$KIT" move work "$ID"
+    [ "$status" -eq 0 ]
+}
+
+@test "move: refuses when it cannot tell whether the session is open" {
+    move_setup
+    transcript "$HOME/.claude-auto" "$REPO"
+    for bad in 'not json' '{}' ''; do
+        printf '%s' "$bad" >"$HOME/.claude-auto/agents.json"
+        run "$KIT" move work "$ID"
+        refused
+        [[ "$output" == *"cannot tell"* ]]
+    done
+}
+
+@test "move: checks for open sessions with agent view turned off in the shell" {
+    move_setup
+    transcript "$HOME/.claude-auto" "$REPO"
+    export CLAUDE_CODE_DISABLE_AGENT_VIEW=1
+    run "$KIT" move work "$ID"
+    [ "$status" -eq 0 ]
+}
+
+@test "move: refuses a kit that does not exist, and names the kits" {
+    move_setup
+    transcript "$HOME/.claude-auto" "$REPO"
+    run "$KIT" move wrok "$ID"
+    refused
+    [[ "$output" == *"unknown kit 'wrok' (known: main work auto)"* ]]
+}
+
+@test "move: refuses a session no kit has" {
+    move_setup
+    run "$KIT" move work "$ID"
+    refused
+    [[ "$output" == *"no kit has"* ]]
+}
+
+@test "move: refuses a session the kit already has, and says how to resume it" {
+    move_setup
+    transcript "$HOME/.claude-work" "$REPO"
+    run "$KIT" move work "$ID"
+    refused
+    [[ "$output" == *"already"*"claude-kit work --resume $ID"* ]]
+}
+
+@test "move: refuses when two kits have the session" {
+    move_setup
+    transcript "$HOME/.claude-auto" "$REPO"
+    transcript "$HOME/.claude" "$REPO"
+    run "$KIT" move work "$ID"
+    refused
+    [[ "$output" == *"more than one"* ]]
+}
+
+@test "move: refuses when the session's folder is gone" {
+    move_setup
+    transcript "$HOME/.claude-auto" "$REPO"
+    rmdir "$REPO"
+    run "$KIT" move work "$ID"
+    refused
+    [[ "$output" == *"folder is gone"* ]]
+}
+
+@test "move: refuses when the transcript does not say where the session ran" {
+    move_setup
+    file="$(transcript "$HOME/.claude-auto" "$REPO")"
+    echo '{"type":"summary"}' >"$file"
+    run "$KIT" move work "$ID"
+    refused
+    [[ "$output" == *"cannot tell which folder"* ]]
+}
+
+@test "move: refuses anything that is not a full session id" {
+    move_setup
+    for bad in '*' 11111111 "../$ID"; do
+        run "$KIT" move work "$bad"
+        refused
+        [[ "$output" == *"not a session id"* ]]
+    done
+}
+
+@test "move: with no kit given, prints the usage and fails" {
+    move_setup
+    run "$KIT" move
+    refused
+    [[ "$output" == *"claude-kit move"* ]]
+}
+
+# --- without a session id: pick from this folder's conversations ---
+
+# Writes a conversation $2 in config dir $1 that ran in $REPO, with title $3, last used at $4.
+conversation() {
+    local file="$1/projects/${REPO//[^A-Za-z0-9-]/-}/$2.jsonl"
+    mkdir -p "$(dirname "$file")"
+    printf '{"type":"user","entrypoint":"cli","cwd":"%s"}\n{"type":"ai-title","aiTitle":"%s"}\n' "$REPO" "$3" >"$file"
+    touch -t "$4" "$file"
+}
+
+@test "move: lists this folder's conversations from the other kits, newest first" {
+    move_setup
+    conversation "$HOME/.claude-auto" "$OLD" "Old talk" 202601010900
+    conversation "$HOME/.claude" "$NEW" "New talk" 202601020900
+    conversation "$HOME/.claude-work" "$ID" "Already in work" 202601030900
+    cd "$REPO"
+    run "$KIT" move work <<<""
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"1) "*"main"*"New talk"*"2) "*"auto"*"Old talk"* ]]
+    [[ "$output" != *"Already in work"* ]]
+}
+
+@test "move: Enter picks the newest" {
+    move_setup
+    conversation "$HOME/.claude-auto" "$OLD" "Old talk" 202601010900
+    conversation "$HOME/.claude" "$NEW" "New talk" 202601020900
+    cd "$REPO"
+    run "$KIT" move work <<<""
+    [ "$status" -eq 0 ]
+    grep -q "$NEW" "$WORK/started"
+}
+
+@test "move: a number picks that conversation, and further arguments still reach claude" {
+    move_setup
+    conversation "$HOME/.claude-auto" "$OLD" "Old talk" 202601010900
+    conversation "$HOME/.claude" "$NEW" "New talk" 202601020900
+    cd "$REPO"
+    run "$KIT" move work -n "new name" <<<"2"
+    [ "$status" -eq 0 ]
+    grep -q "$OLD" "$WORK/started"
+    [ "$(tail -2 "$WORK/started")" = $'-n\nnew name' ]
+}
+
+@test "move: anything else picks nothing" {
+    move_setup
+    conversation "$HOME/.claude-auto" "$OLD" "Old talk" 202601010900
+    cd "$REPO"
+    for bad in 0 2 q 08 "1 1"; do
+        run "$KIT" move work <<<"$bad"
+        refused
+        [[ "$output" == *"nothing picked"* ]]
+    done
+    run "$KIT" move work </dev/null
+    refused
+    [[ "$output" == *"nothing picked"* ]]
+}
+
+@test "move: leaves out an open conversation and says so" {
+    move_setup
+    conversation "$HOME/.claude-auto" "$OLD" "Old talk" 202601010900
+    conversation "$HOME/.claude" "$NEW" "New talk" 202601020900
+    echo "[{\"sessionId\":\"$NEW\"}]" >"$HOME/.claude/agents.json"
+    cd "$REPO"
+    run "$KIT" move work <<<""
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"still open"*"New talk"*"main"* ]]
+    grep -q "$OLD" "$WORK/started"
+}
+
+@test "move: shows your own title first, then Claude's, then the last prompt, then the first" {
+    move_setup
+    dir="$HOME/.claude-auto/projects/${REPO//[^A-Za-z0-9-]/-}"
+    conversation "$HOME/.claude-auto" "$OLD" "Claude title" 202601010900
+    file="$dir/$OLD.jsonl"
+    cd "$REPO"
+    echo '{"type":"custom-title","customTitle":"My title"}' >>"$file"
+    run "$KIT" move --dry-run work <<<""
+    [[ "$output" == *"My title"* && "$output" != *"Claude title"* ]]
+    printf '%s\n' '{"type":"user","entrypoint":"cli","message":{"content":"<command-name>/login"}}' \
+        '{"type":"user","message":{"content":[{"type":"text","text":"First\nask"}]}}' >"$file"
+    run "$KIT" move --dry-run work <<<""
+    [[ "$output" == *"First ask"* ]]
+    echo '{"type":"last-prompt","lastPrompt":"Last ask"}' >>"$file"
+    run "$KIT" move --dry-run work <<<""
+    [[ "$output" == *"Last ask"* && "$output" != *"First ask"* ]]
+}
+
+@test "move: leaves out conversations nothing was said in, and subagent files" {
+    move_setup
+    conversation "$HOME/.claude-auto" "$OLD" "Old talk" 202601010900
+    conversation "$HOME/.claude-auto" agent-a0a7f04 "Subagent" 202601030900
+    dir="$HOME/.claude-auto/projects/${REPO//[^A-Za-z0-9-]/-}"
+    echo '{"type":"user","entrypoint":"cli"}' >"$dir/$NEW.jsonl"
+    cd "$REPO"
+    run "$KIT" move --dry-run work <<<""
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"1) "*"Old talk"* && "$output" != *"2) "* && "$output" != *"Subagent"* ]]
+}
+
+@test "move: leaves out sessions a script started" {
+    move_setup
+    conversation "$HOME/.claude-auto" "$OLD" "Old talk" 202601010900
+    conversation "$HOME/.claude-auto" "$NEW" "Run by claude -p" 202601020900
+    conversation "$HOME/.claude-auto" "$ID" "Run by an old SDK" 202601020900
+    dir="$HOME/.claude-auto/projects/${REPO//[^A-Za-z0-9-]/-}"
+    sed 's/"cli"/"sdk-cli"/' "$dir/$NEW.jsonl" >"$WORK/t" && cat "$WORK/t" >"$dir/$NEW.jsonl"
+    sed 's/"entrypoint":"cli",//' "$dir/$ID.jsonl" >"$WORK/t" && cat "$WORK/t" >"$dir/$ID.jsonl"
+    cd "$REPO"
+    run "$KIT" move --dry-run work <<<""
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"1) "*"Old talk"* && "$output" != *"Run by"* ]]
+}
+
+@test "move: a very long prompt is cut short" {
+    move_setup
+    conversation "$HOME/.claude-auto" "$OLD" "$(printf 'long  %.0s' {1..5000})" 202601010900
+    cd "$REPO"
+    run "$KIT" move --dry-run work <<<""
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"long long"* ]]
+    [ "${#output}" -lt 400 ]
+}
+
+@test "move: lists no more than ten" {
+    move_setup
+    for n in 10 11 12 13 14 15 16 17 18 19 20; do
+        conversation "$HOME/.claude-auto" "aaaaaa$n-2222-3333-4444-555555555555" "Talk $n" "2026010109$n"
+    done
+    cd "$REPO"
+    run "$KIT" move --dry-run work <<<""
+    [[ "$output" == *"Talk 20"*"10) "*"Talk 11"* && "$output" != *"Talk 10"* ]]
+}
+
+@test "move: says so when this folder has no conversation in another kit" {
+    move_setup
+    conversation "$HOME/.claude-auto" "$OLD" "Old talk" 202601010900
+    cd "$WORK"
+    run "$KIT" move work <<<""
+    refused
+    [[ "$output" == *"no conversation"*"$WORK"* ]]
+}
+
+@test "move: --help prints the usage" {
+    move_setup
+    run "$KIT" move --help
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"claude-kit move"* ]]
+}
+
+@test "move: the copy starts with the kit's extra args" {
+    move_setup
+    file="$(transcript "$HOME/.claude-work" "$REPO")"
+    run "$KIT" move auto "$ID"
+    [ "$status" -eq 0 ]
+    [ "$(tail -5 "$WORK/started")" = $'--permission-mode\nacceptEdits\n--resume\n'"$file"$'\n--fork-session' ]
+}
+
+@test "move: into a kit using ~/.claude leaves CLAUDE_CONFIG_DIR unset" {
+    move_setup
+    transcript "$HOME/.claude-work" "$REPO"
+    export CLAUDE_CONFIG_DIR=/elsewhere
+    run "$KIT" move main "$ID"
+    [ "$status" -eq 0 ]
+    [ "$(sed -n 2p "$WORK/started")" = "<unset>" ]
+}
+
+@test "move: two kits sharing a config dir count as one" {
+    move_setup
+    echo "twin ~/.claude-auto" >>"$CLAUDE_KITS_DIR/kits.conf"
+    conversation "$HOME/.claude-auto" "$OLD" "Old talk" 202601010900
+    cd "$REPO"
+    run "$KIT" move --dry-run work <<<""
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"2) "* ]]
+    run "$KIT" move twin "$OLD"
+    refused
+    [[ "$output" == *"already"* ]]
+}
+
+@test "move: works with a kits folder given as a relative path" {
+    move_setup
+    transcript "$HOME/.claude-auto" "$REPO"
+    mkdir "$CLAUDE_KITS_DIR/work"
+    echo hi >"$CLAUDE_KITS_DIR/work/CLAUDE.md"
+    cd "$WORK"
+    CLAUDE_KITS_DIR=kits run "$KIT" move work "$ID"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$HOME/.claude-work/CLAUDE.md")" = hi ]
+}
+
+@test "move: without jq it says so and starts nothing" {
+    move_setup
+    transcript "$HOME/.claude-auto" "$REPO"
+    mkdir "$WORK/nojq"
+    for tool in env bash cat dirname basename; do ln -s "$(command -v "$tool")" "$WORK/nojq/$tool"; done
+    PATH="$WORK/nojq" run "$KIT" move work "$ID"
+    refused
+    [[ "$output" == *"jq"* ]]
+}
+
+@test "kits.conf rejects a kit named move" {
+    echo "move ~/.claude-move" >>"$CLAUDE_KITS_DIR/kits.conf"
+    run "$KIT" kits
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"kits.conf line 6: 'move' is a claude-kit command and can't be a kit name"* ]]
 }

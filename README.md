@@ -80,9 +80,24 @@ export CLAUDE_KIT_MEMORY_DIR=~/kit-memory     # in your shell profile
 - **Only through claude-kit:** a plain `claude` started outside claude-kit keeps its config dir's own memory.
 - **Existing memories** stay where they are. To keep them, copy each kit's `<config dir>/projects/<project>/memory/` files into the shared folder and merge their `MEMORY.md` indexes.
 
+### Moving a conversation to another kit
+
+Claude Code keeps conversations inside the config dir, so a session started in the wrong kit can't be resumed from the right one. `claude-kit move` continues a copy of it there. Exit the session, then in the same folder:
+
+```
+claude-kit move work
+#   1) Mar 02 14:10  main      Fix the login redirect
+#   2) Mar 01 09:32  auto      Update the changelog
+# Copy which one to work? [1]
+```
+
+Press Enter for the newest, or type a number. The copy gets a new session ID, and the original isn't changed.
+
+The copy runs with the new kit's settings, plugins and login. If the two kits use different Claude accounts, the conversation's history goes to the new kit's account.
+
 ## Install
 
-claude-kit is one bash script. It needs bash 3.2 or later (the version macOS ships works) and git.
+claude-kit is one bash script. It needs bash 3.2 or later (the version macOS ships works) and git. `claude-kit move` also needs [jq](https://jqlang.org).
 
 ```
 git clone https://github.com/malston/claude-kit.git ~/code/claude-kit
@@ -187,6 +202,7 @@ Inside a session, `/plugin` does the same for the kit you started.
 |---|---|
 | `claude-kit <kit> [args...]` | Starts Claude Code with the kit's config dir and extra args, then your args. |
 | `claude-kit link [<kit>...]` | Links each kit's files into its config dir. With no kits, links every kit except one using `~/.claude`. |
+| `claude-kit move [--dry-run] <kit> [<session-id>] [args...]` | Starts a copy of a conversation from another kit in this one. Without a session ID, lists the current folder's conversations to pick from. |
 | `claude-kit kits` | Prints one line per kit: name, config dir (with `~` expanded), extra args and aliases (comma-separated), separated by tabs. For scripts that need your kit list without parsing `kits.conf`, and to see which alias runs which kit. |
 | `claude-kit aliases` | Prints a shell `alias` definition for each alias in `kits.conf`. Load them with `eval "$(claude-kit aliases)"`. |
 | `claude-kit --help` | Shows usage and the kits defined in your `kits.conf`. |
@@ -206,7 +222,7 @@ alias   c       main
 alias   cwork   work
 ```
 
-- **Kit names** use letters, digits, `-` and `_`. `alias`, `link`, `kits` and `aliases` are reserved. Each name may appear once.
+- **Kit names** use letters, digits, `-` and `_`. `alias`, `link`, `move`, `kits` and `aliases` are reserved. Each name may appear once.
 - **Alias lines** (`alias <name> <kit>`) give a kit a shell alias. Alias names use letters, digits, `-` and `_`, can't start with `-`, each may appear once, and the kit must be defined somewhere in the file. A kit can have several aliases.
 - **The config dir** starts with `/` or `~/`. A kit whose config dir is `~/.claude` uses Claude Code's default config dir.
 - **Extra args** are optional. They are split on whitespace, with no quoting, and go before the args you pass.
@@ -223,6 +239,16 @@ claude-kit stops with the line number when a line breaks one of these rules.
 - It checks every link before creating any. If a link path already holds a file, or a link to somewhere else, or one of its parent folders isn't a directory, it stops and changes nothing.
 - It's safe to re-run. Links that are already right are left as they are.
 - Launching a kit also links any of its files that have no link yet, so a file added to the kits folder, or to a folder symlinked into it, reaches the config dir on the next launch. It names each new link, warns about a path that already holds something else, and starts the session either way.
+
+### move
+
+- It lists the 10 latest conversations that ran in the current folder under your other kits, newest first. It leaves out those a script started, such as `claude -p` runs.
+- With a session ID, which `/status` shows, it asks nothing and works from any folder. The copy starts in the folder the conversation ran in.
+- Arguments after the kit and session ID go to `claude`, as in a normal launch.
+- `--dry-run` says what it would start, and starts nothing.
+- It refuses while the session is open under any kit. It asks `claude agents --json` for each kit, and also refuses if that gives no list.
+- `/rewind` snapshots and permissions granted for the session don't move.
+- It reads Claude Code's transcript files for titles and folders. That format is internal to Claude Code and can change.
 
 ### Environment
 
